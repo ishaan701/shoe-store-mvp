@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shop</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <div><h2 id="sname" style="margin:0">Loading…</h2><div class="muted" id="smeta"></div></div>
+  <button class="btn small" id="trackBtn">Track order</button>
+</div></header>
+
+<div class="wrap">
+  <div id="closed" class="card pad" style="display:none;background:#fff7ed"><b>Online orders are paused.</b> Please visit or call the store.</div>
+  <div class="toolbar">
+    <input id="q" placeholder="Search name or brand">
+    <select id="fsize"><option value="">Any size</option></select>
+    <select id="fcat"><option value="">All categories</option></select>
+  </div>
+  <div class="grid" id="grid"></div>
+  <div class="empty" id="empty" style="display:none">No products match. Try another size or search.</div>
+  <div style="height:80px"></div>
+</div>
+
+<div class="cartbar" id="cartbar" style="display:none">
+  <div><b id="cartCount"></b> · <span id="cartTotal"></span></div>
+  <button class="btn" id="viewCart">View cart</button>
+</div>
+<div id="modalRoot"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+let products = [], store = {}, cart = JSON.parse(localStorage.getItem('cart') || '[]');
+const save = () => localStorage.setItem('cart', JSON.stringify(cart));
+
+async function api(path, opts) {
+  const r = await fetch(path, opts && { ...opts, headers: { 'Content-Type': 'application/json' }, body: opts.body && JSON.stringify(opts.body) });
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || 'Something went wrong');
+  return d;
+}
+async function load() {
+  [store, products] = await Promise.all([api('/api/store'), api('/api/products')]);
+  document.title = store.store_name;
+  $('#sname').textContent = store.store_name;
+  $('#smeta').textContent = [store.address, store.hours, store.phone && '📞 ' + store.phone].filter(Boolean).join(' · ');
+  $('#closed').style.display = store.accepting_orders === '1' ? 'none' : 'block';
+  const sizes = [...new Set(products.flatMap(p => p.variants.map(v => v.size)))].sort((a, b) => parseFloat(a) - parseFloat(b));
+  const cats = [...new Set(products.map(p => p.category).filter(Boolean))].sort();
+  const cs = $('#fsize').value, cc = $('#fcat').value;
+  $('#fsize').innerHTML = '<option value="">Any size</option>' + sizes.map(s => `<option>${s}</option>`).join('');
+  $('#fcat').innerHTML = '<option value="">All categories</option>' + cats.map(s => `<option>${s}</option>`).join('');
+  $('#fsize').value = cs; $('#fcat').value = cc;
+  // drop cart lines that no longer exist
+  cart = cart.filter(l => products.some(p => p.variants.some(v => v.id === l.variant_id)));
+  save(); render(); renderCart();
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+function render() {
+  const q = $('#q').value.toLowerCase(), fs = $('#fsize').value, fc = $('#fcat').value;
+  const list = products.filter(p => (!q || (p.name + ' ' + p.brand).toLowerCase().includes(q)) && (!fc || p.category === fc) && (!fs || p.variants.some(v => v.size === fs)));
+  $('#empty').style.display = list.length ? 'none' : 'block';
+  $('#grid').innerHTML = list.map(p => `
+    <div class="card" style="cursor:pointer" data-id="${p.id}">
+      <div class="pimg">${p.image_url ? `<img src="${esc(p.image_url)}" alt="" loading="lazy">` : '👟'}</div>
+      <div class="pad"><div class="muted">${esc(p.brand)}</div><div><b>${esc(p.name)}</b></div>
+      <div class="price">${inr(p.price)}${p.mrp > p.price ? `<span class="mrp">${inr(p.mrp)}</span>` : ''}</div>
+      <div class="muted">${[...new Set(p.variants.map(v => v.size))].length} sizes available</div></div>
+    </div>`).join('');
+  document.querySelectorAll('#grid .card').forEach(c => c.onclick = () => openProduct(Number(c.dataset.id)));
+}
+['q', 'fsize', 'fcat'].forEach(id => $('#' + id).addEventListener('input', render));
+
+function modal(html) {
+  $('#modalRoot').innerHTML = `<div class="modal-bg"><div class="modal">${html}</div></div>`;
+  $('.modal-bg').onclick = (e) => { if (e.target.classList.contains('modal-bg')) closeModal(); };
+}
+const closeModal = () => $('#modalRoot').innerHTML = '';
+
+function openProduct(id) {
+  const p = products.find(x => x.id === id);
+  const colours = [...new Set(p.variants.map(v => v.colour))];
+  let colour = colours[0], vid = null;
+  const draw = () => {
+    const vs = p.variants.filter(v => v.colour === colour);
+    modal(`
+      <div class="row spread"><h3>${esc(p.name)}</h3><button class="btn small" id="x">✕</button></div>
+      ${p.image_url ? `<div class="pimg" style="border-radius:10px;margin-bottom:10px"><img src="${esc(p.image_url)}" alt=""></div>` : ''}
+      <div class="muted">${esc(p.brand)} ${p.category ? '· ' + esc(p.category) : ''}</div>
+      <div class="price" style="font-size:1.2rem">${inr(p.price)}${p.mrp > p.price ? `<span class="mrp">${inr(p.mrp)}</span>` : ''}</div>
+      <p>${esc(p.description)}</p>
+      ${colours.length > 1 || colours[0] ? `<label>Colour</label>${colours.map(c => `<span class="chip ${c === colour ? 'sel' : ''}" data-c="${esc(c)}">${esc(c || 'Standard')}</span>`).join('')}` : ''}
+      <label>Size (only sizes in stock)</label>
+      ${vs.map(v => `<span class="chip ${v.id === vid ? 'sel' : ''}" data-v="${v.id}">${esc(v.size)}${v.available <= 2 ? ` <small>(${v.available} left)</small>` : ''}</span>`).join('')}
+      <div class="err" id="perr"></div>
+      <button class="btn primary" style="width:100%;margin-top:12px" id="add">Add to cart</button>`);
+    $('#x').onclick = closeModal;
+    document.querySelectorAll('[data-c]').forEach(e => e.onclick = () => { colour = e.dataset.c; vid = null; draw(); });
+    document.querySelectorAll('[data-v]').forEach(e => e.onclick = () => { vid = Number(e.dataset.v); draw(); });
+    $('#add').onclick = () => {
+      if (!vid) return $('#perr').textContent = 'Please pick a size';
+      const v = p.variants.find(x => x.id === vid);
+      const line = cart.find(l => l.variant_id === vid);
+      if (line) line.qty = Math.min(line.qty + 1, v.available); else cart.push({ variant_id: vid, qty: 1 });
+      save(); renderCart(); closeModal();
+    };
+  };
+  draw();
+}
+function lineInfo(l) {
+  for (const p of products) { const v = p.variants.find(x => x.id === l.variant_id); if (v) return { p, v }; }
+}
+function renderCart() {
+  const n = cart.reduce((s, l) => s + l.qty, 0);
+  const total = cart.reduce((s, l) => { const i = lineInfo(l); return s + (i ? i.v.price * l.qty : 0); }, 0);
+  $('#cartbar').style.display = n ? 'flex' : 'none';
+  $('#cartCount').textContent = n + (n === 1 ? ' pair' : ' pairs');
+  $('#cartTotal').textContent = inr(total);
+}
+$('#viewCart').onclick = openCart;
+function openCart() {
+  const total = cart.reduce((s, l) => { const i = lineInfo(l); return s + i.v.price * l.qty; }, 0);
+  modal(`
+    <div class="row spread"><h3>Your cart</h3><button class="btn small" id="x">✕</button></div>
+    ${cart.map((l, idx) => { const { p, v } = lineInfo(l); return `
+      <div class="row spread" style="padding:8px 0;border-bottom:1px solid var(--line)">
+        <div><b>${esc(p.name)}</b><div class="muted">Size ${esc(v.size)}${v.colour ? ' · ' + esc(v.colour) : ''} · ${inr(v.price)}</div></div>
+        <div class="row"><button class="btn small" data-m="${idx}">−</button><b>${l.qty}</b><button class="btn small" data-p="${idx}">+</button></div>
+      </div>`; }).join('')}
+    <div class="row spread" style="margin:12px 0"><b>Total</b><b>${inr(total)}</b></div>
+    <div class="muted">Pay at the store or on delivery. No online payment.</div>
+    <label>Your name</label><input id="cn" value="${esc(localStorage.getItem('cn') || '')}">
+    <label>Mobile number</label><input id="cp" inputmode="numeric" value="${esc(localStorage.getItem('cp') || '')}">
+    <label>How do you want it?</label>
+    <select id="cf"><option value="PICKUP">Pick up from store</option><option value="DELIVERY">Home delivery</option></select>
+    <div id="addrBox" style="display:none"><label>Delivery address</label><textarea id="ca" rows="3"></textarea></div>
+    <label>Note (optional)</label><input id="cnote">
+    <div class="err" id="cerr"></div>
+    <button class="btn primary" style="width:100%;margin-top:12px" id="place" ${store.accepting_orders === '1' ? '' : 'disabled'}>Place order</button>`);
+  $('#x').onclick = closeModal;
+  $('#cf').onchange = () => $('#addrBox').style.display = $('#cf').value === 'DELIVERY' ? 'block' : 'none';
+  document.querySelectorAll('[data-m]').forEach(b => b.onclick = () => { const l = cart[b.dataset.m]; l.qty--; if (l.qty < 1) cart.splice(b.dataset.m, 1); save(); renderCart(); cart.length ? openCart() : closeModal(); });
+  document.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { const l = cart[b.dataset.p]; const { v } = lineInfo(l); if (l.qty < v.available) l.qty++; save(); renderCart(); openCart(); });
+  $('#place').onclick = async () => {
+    $('#place').disabled = true; $('#cerr').textContent = '';
+    try {
+      const body = { name: $('#cn').value, phone: $('#cp').value, fulfilment: $('#cf').value, address: $('#ca').value, note: $('#cnote').value, items: cart };
+      const r = await api('/api/orders', { method: 'POST', body });
+      localStorage.setItem('cn', body.name); localStorage.setItem('cp', body.phone);
+      localStorage.setItem('lastOrder', r.number);
+      cart = []; save(); renderCart();
+      modal(`<h3>Order placed ✓</h3><p>Your order number is <b>${r.number}</b>. Total ${inr(r.total)}.</p>
+        <p class="muted">The store will confirm shortly. Keep this number and your phone number to check status.</p>
+        <button class="btn primary" style="width:100%" id="ok">Done</button>`);
+      $('#ok').onclick = () => { closeModal(); load(); };
+    } catch (e) { $('#cerr').textContent = e.message; $('#place').disabled = false; load(); }
+  };
+}
+$('#trackBtn').onclick = () => {
+  modal(`<div class="row spread"><h3>Track your order</h3><button class="btn small" id="x">✕</button></div>
+    <label>Order number</label><input id="tn" value="${esc(localStorage.getItem('lastOrder') || '')}">
+    <label>Mobile number used</label><input id="tp" inputmode="numeric" value="${esc(localStorage.getItem('cp') || '')}">
+    <button class="btn primary" style="width:100%;margin-top:12px" id="go">Check status</button>
+    <div id="tres"></div>`);
+  $('#x').onclick = closeModal;
+  const check = async () => {
+    try {
+      const o = await api(`/api/orders/lookup?number=${encodeURIComponent($('#tn').value.trim())}&phone=${encodeURIComponent($('#tp').value)}`);
+      $('#tres').innerHTML = `<div style="margin-top:14px"><span class="badge ${o.status}">${o.status.replace(/_/g, ' ')}</span>
+        ${o.reason && o.status === 'REJECTED' ? `<p class="err">Reason: ${esc(o.reason)}</p>` : ''}
+        <ul>${o.items.map(i => `<li>${esc(i.name)} — size ${esc(i.size)} × ${i.qty}</li>`).join('')}</ul>
+        <b>Total ${inr(o.total)}</b> · ${o.fulfilment === 'PICKUP' ? 'Pickup' : 'Delivery'}
+        ${o.status === 'PLACED' ? '<button class="btn danger small" id="cx" style="margin-left:10px">Cancel order</button>' : ''}</div>`;
+      const cx = $('#cx'); if (cx) cx.onclick = async () => { await api('/api/orders/lookup/cancel', { method: 'POST', body: { number: o.number, phone: $('#tp').value } }); check(); load(); };
+    } catch (e) { $('#tres').innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  };
+  $('#go').onclick = check;
+};
+load();
+setInterval(() => { if (!$('#modalRoot').innerHTML) load(); }, 60000);
+</script>
+</body>
+</html>

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Store admin</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="login" class="wrap" style="max-width:360px;margin-top:80px;display:none">
+  <h2>Store admin</h2>
+  <label>PIN</label><input id="pin" type="password" inputmode="numeric" autofocus>
+  <div class="err" id="lerr"></div>
+  <button class="btn primary" style="width:100%;margin-top:12px" id="loginBtn">Log in</button>
+</div>
+
+<div id="app" style="display:none">
+<header class="top"><div class="wrap">
+  <h2 style="margin:0" id="title">Admin</h2>
+  <div class="row"><a class="btn small" href="/" target="_blank">View shop</a><button class="btn small" id="logout">Log out</button></div>
+</div></header>
+<div class="wrap">
+  <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));margin-bottom:8px" id="stats"></div>
+  <div class="tabs" id="tabs">
+    <button class="btn on" data-t="orders">Orders <span id="newBadge"></span></button>
+    <button class="btn" data-t="stock">Stock</button>
+    <button class="btn" data-t="settings">Store info</button>
+  </div>
+  <div id="view"></div>
+</div>
+</div>
+<div id="modalRoot"></div>
+<div id="toastRoot"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const inr = (n) => '₹' + Number(n).toLocaleString('en-IN');
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+let pin = localStorage.getItem('adminPin') || '', tab = 'orders', ordFilter = 'OPEN', lastNew = null, timer;
+
+async function api(path, method = 'GET', body) {
+  const r = await fetch(path, { method, headers: { 'Content-Type': 'application/json', 'X-Admin-Pin': pin }, body: body && JSON.stringify(body) });
+  const d = await r.json();
+  if (r.status === 401 && path !== '/api/admin/login') { showLogin(); throw new Error('Please log in'); }
+  if (!r.ok) throw new Error(d.error || 'Something went wrong');
+  return d;
+}
+function toast(msg) { const t = document.createElement('div'); t.className = 'toast'; t.textContent = msg; $('#toastRoot').appendChild(t); setTimeout(() => t.remove(), 2500); }
+function modal(html) { $('#modalRoot').innerHTML = `<div class="modal-bg"><div class="modal">${html}</div></div>`; $('.modal-bg').onclick = (e) => { if (e.target.classList.contains('modal-bg')) closeModal(); }; }
+const closeModal = () => $('#modalRoot').innerHTML = '';
+
+function showLogin() { $('#app').style.display = 'none'; $('#login').style.display = 'block'; clearInterval(timer); }
+$('#loginBtn').onclick = async () => {
+  pin = $('#pin').value;
+  try { await api('/api/admin/login', 'POST', { pin }); localStorage.setItem('adminPin', pin); start(); }
+  catch (e) { $('#lerr').textContent = e.message; }
+};
+$('#pin').addEventListener('keydown', e => { if (e.key === 'Enter') $('#loginBtn').click(); });
+$('#logout').onclick = () => { localStorage.removeItem('adminPin'); pin = ''; showLogin(); };
+document.querySelectorAll('#tabs .btn').forEach(b => b.onclick = () => { tab = b.dataset.t; document.querySelectorAll('#tabs .btn').forEach(x => x.classList.toggle('on', x === b)); draw(); });
+
+async function start() {
+  try { await api('/api/admin/summary'); } catch { return showLogin(); }
+  $('#login').style.display = 'none'; $('#app').style.display = 'block';
+  const s = await api('/api/admin/settings'); $('#title').textContent = s.store_name;
+  draw(); clearInterval(timer); timer = setInterval(() => { if (!$('#modalRoot').innerHTML && tab === 'orders') draw(); else refreshStats(); }, 20000);
+}
+async function refreshStats() {
+  const s = await api('/api/admin/summary');
+  $('#stats').innerHTML = [['New orders', s.new_orders], ['Open orders', s.open_orders], ['Completed', s.completed], ['Days stock updated (14d)', s.days_with_stock_update_14d]]
+    .map(([k, v]) => `<div class="card stat"><span class="muted">${k}</span><b>${v}</b></div>`).join('');
+  $('#newBadge').innerHTML = s.new_orders ? `<span class="badge PLACED">${s.new_orders}</span>` : '';
+  if (lastNew !== null && s.new_orders > lastNew) { toast('🔔 New order received'); try { new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAABErAAABAAgAZGF0YQAAAAA=').play(); } catch {} }
+  lastNew = s.new_orders;
+}
+async function draw() { refreshStats(); ({ orders: drawOrders, stock: drawStock, settings: drawSettings })[tab](); }
+
+// ---------- ORDERS ----------
+const NEXT = (o) => {
+  const a = [];
+  if (o.status === 'PLACED') a.push(['ACCEPTED', 'Accept', 'primary'], ['REJECTED', 'Reject', 'danger']);
+  if (o.status === 'ACCEPTED') { a.push(o.fulfilment === 'PICKUP' ? ['READY_FOR_PICKUP', 'Ready for pickup', 'primary'] : ['OUT_FOR_DELIVERY', 'Out for delivery', 'primary']); a.push(['COMPLETED', 'Mark completed', ''], ['CANCELLED', 'Cancel', 'danger']); }
+  if (o.status === 'READY_FOR_PICKUP' || o.status === 'OUT_FOR_DELIVERY') a.push(['COMPLETED', 'Mark completed', 'primary'], ['CANCELLED', 'Cancel', 'danger']);
+  return a;
+};
+async function drawOrders() {
+  const all = await api('/api/admin/orders');
+  const open = ['PLACED', 'ACCEPTED', 'READY_FOR_PICKUP', 'OUT_FOR_DELIVERY'];
+  const list = ordFilter === 'OPEN' ? all.filter(o => open.includes(o.status)) : all;
+  $('#view').innerHTML = `
+    <div class="row" style="margin-bottom:10px"><button class="btn small ${ordFilter === 'OPEN' ? 'primary' : ''}" data-f="OPEN">Open</button><button class="btn small ${ordFilter === 'ALL' ? 'primary' : ''}" data-f="ALL">All history</button></div>
+    ${list.length ? list.map(o => `
+      <div class="card pad" style="margin-bottom:10px">
+        <div class="row spread wrap-r"><div><b>${o.number}</b> <span class="badge ${o.status}">${o.status.replace(/_/g, ' ')}</span></div><span class="muted">${new Date(o.created_at + 'Z').toLocaleString()}</span></div>
+        <div style="margin:6px 0"><b>${esc(o.customer_name)}</b> · <a href="tel:${o.phone}">${o.phone}</a></div>
+        <div class="muted">${o.fulfilment === 'PICKUP' ? '🏬 Pickup' : '🛵 Delivery: ' + esc(o.address)}${o.note ? ' · Note: ' + esc(o.note) : ''}</div>
+        <ul style="margin:8px 0">${o.items.map(i => `<li>${esc(i.name)} — size <b>${esc(i.size)}</b>${i.colour ? ', ' + esc(i.colour) : ''} × ${i.qty} (${inr(i.unit_price)})</li>`).join('')}</ul>
+        <div class="row spread wrap-r"><b>${inr(o.total)} · pay at ${o.fulfilment === 'PICKUP' ? 'store' : 'delivery'}</b>
+          <div class="row wrap-r">${NEXT(o).map(([s, l, c]) => `<button class="btn small ${c}" data-o="${o.id}" data-s="${s}">${l}</button>`).join('')}</div></div>
+        ${o.reason ? `<div class="err">Reason: ${esc(o.reason)}</div>` : ''}
+      </div>`).join('') : '<div class="empty">No orders here yet. Share your shop link to get your first one.</div>'}`;
+  document.querySelectorAll('[data-f]').forEach(b => b.onclick = () => { ordFilter = b.dataset.f; drawOrders(); });
+  document.querySelectorAll('[data-o]').forEach(b => b.onclick = async () => {
+    let reason = '';
+    if (b.dataset.s === 'REJECTED') { reason = prompt('Reason for rejecting (shown to customer):', 'Out of stock'); if (reason === null) return; }
+    if (b.dataset.s === 'CANCELLED' && !confirm('Cancel this order and release the stock?')) return;
+    try { await api(`/api/admin/orders/${b.dataset.o}/status`, 'PATCH', { status: b.dataset.s, reason }); drawOrders(); refreshStats(); } catch (e) { alert(e.message); }
+  });
+}
+
+// ---------- STOCK ----------
+async function drawStock() {
+  const ps = await api('/api/admin/products');
+  $('#view').innerHTML = `
+    <div class="row spread" style="margin-bottom:10px"><h3 style="margin:0">Products & stock</h3><button class="btn primary" id="addP">+ Add product</button></div>
+    <div class="muted" style="margin-bottom:10px">Type the pairs you actually have on the shelf in each size and press Save. “Reserved” = held for open online orders.</div>
+    ${ps.length ? ps.map(p => `
+      <div class="card pad" style="margin-bottom:12px;${p.active ? '' : 'opacity:.6'}">
+        <div class="row spread wrap-r"><div><b>${esc(p.name)}</b> <span class="muted">${esc(p.brand)} · ${inr(p.price)}${p.active ? '' : ' · hidden'}</span></div>
+          <div class="row"><button class="btn small" data-edit="${p.id}">Edit</button><button class="btn small danger" data-del="${p.id}">Delete</button></div></div>
+        <table><tr><th>Size</th><th>Colour</th><th>On shelf</th><th>Reserved</th><th></th></tr>
+        ${p.variants.map(v => `<tr><td>${esc(v.size)}</td><td>${esc(v.colour)}</td>
+          <td><input type="number" min="0" value="${v.on_hand}" id="st${v.id}"></td><td>${v.reserved}</td>
+          <td><button class="btn small" data-save="${v.id}">Save</button> <button class="btn small danger" data-rmv="${v.id}">✕</button></td></tr>`).join('')}
+        </table>
+        <button class="btn small" data-addv="${p.id}" style="margin-top:8px">+ Add sizes</button>
+      </div>`).join('') : '<div class="empty">No products yet. Add your first one.</div>'}`;
+  $('#addP').onclick = () => productForm();
+  const byId = (id) => ps.find(p => p.id === Number(id));
+  document.querySelectorAll('[data-edit]').forEach(b => b.onclick = () => productForm(byId(b.dataset.edit)));
+  document.querySelectorAll('[data-addv]').forEach(b => b.onclick = () => sizesForm(Number(b.dataset.addv)));
+  document.querySelectorAll('[data-save]').forEach(b => b.onclick = async () => { try { await api(`/api/admin/variants/${b.dataset.save}/stock`, 'PUT', { on_hand: $('#st' + b.dataset.save).value }); toast('Stock saved'); refreshStats(); drawStock(); } catch (e) { alert(e.message); } });
+  document.querySelectorAll('[data-rmv]').forEach(b => b.onclick = async () => { if (!confirm('Remove this size?')) return; try { await api(`/api/admin/variants/${b.dataset.rmv}`, 'DELETE'); drawStock(); } catch (e) { alert(e.message); } });
+  document.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => { if (!confirm('Delete this product?')) return; const r = await api(`/api/admin/products/${b.dataset.del}`, 'DELETE'); if (r.archived) toast('Has past orders, so it was hidden instead'); drawStock(); });
+}
+function parseSizes(text) {
+  // "7:2, 8:3, 9:5" or "7 2" per item; a bare size means 1 pair
+  return text.split(/[,\n;]+/).map(s => s.trim()).filter(Boolean).map(s => { const [size, qty] = s.split(/[:=x\s]+/); return { size: size.trim(), on_hand: qty === undefined || qty === '' ? 1 : Number(qty) }; });
+}
+function productForm(p) {
+  modal(`<div class="row spread"><h3>${p ? 'Edit' : 'Add'} product</h3><button class="btn small" id="x">✕</button></div>
+    <label>Name</label><input id="fn" value="${esc(p?.name)}" placeholder="Air Max 270">
+    <div class="row"><div style="flex:1"><label>Brand</label><input id="fb" value="${esc(p?.brand)}"></div><div style="flex:1"><label>Category</label><input id="fc" value="${esc(p?.category)}" placeholder="Running / Sandals"></div></div>
+    <div class="row"><div style="flex:1"><label>Selling price ₹</label><input id="fp" type="number" value="${p?.price ?? ''}"></div><div style="flex:1"><label>MRP ₹ (optional)</label><input id="fm" type="number" value="${p?.mrp ?? ''}"></div></div>
+    <label>Photo link (optional)</label><input id="fi" value="${esc(p?.image_url)}" placeholder="https://…">
+    <label>Description (optional)</label><textarea id="fd" rows="2">${esc(p?.description)}</textarea>
+    ${p ? `<label><input type="checkbox" id="fa" style="width:auto" ${p.active ? 'checked' : ''}> Show in shop</label>` : `
+    <label>Colour</label><input id="fcol" placeholder="Black">
+    <label>Sizes and pairs in stock</label><textarea id="fs" rows="2" placeholder="7:2, 8:3, 9:5, 10:2   (size:pairs)"></textarea>`}
+    <div class="err" id="ferr"></div>
+    <button class="btn primary" style="width:100%;margin-top:12px" id="sv">Save</button>`);
+  $('#x').onclick = closeModal;
+  $('#sv').onclick = async () => {
+    const body = { name: $('#fn').value, brand: $('#fb').value, category: $('#fc').value, price: $('#fp').value, mrp: $('#fm').value, image_url: $('#fi').value, description: $('#fd').value };
+    try {
+      if (p) { body.active = $('#fa').checked; await api(`/api/admin/products/${p.id}`, 'PUT', body); }
+      else { body.variants = parseSizes($('#fs').value).map(v => ({ ...v, colour: $('#fcol').value })); await api('/api/admin/products', 'POST', body); }
+      closeModal(); toast('Saved'); refreshStats(); drawStock();
+    } catch (e) { $('#ferr').textContent = e.message; }
+  };
+}
+function sizesForm(pid) {
+  modal(`<div class="row spread"><h3>Add sizes</h3><button class="btn small" id="x">✕</button></div>
+    <label>Colour</label><input id="fcol" placeholder="Black">
+    <label>Sizes and pairs</label><textarea id="fs" rows="3" placeholder="7:2, 8:3, 9:5"></textarea>
+    <div class="err" id="ferr"></div><button class="btn primary" style="width:100%;margin-top:12px" id="sv">Add</button>`);
+  $('#x').onclick = closeModal;
+  $('#sv').onclick = async () => {
+    try { for (const v of parseSizes($('#fs').value)) await api(`/api/admin/products/${pid}/variants`, 'POST', { ...v, colour: $('#fcol').value }); closeModal(); drawStock(); refreshStats(); }
+    catch (e) { $('#ferr').textContent = e.message; }
+  };
+}
+
+// ---------- SETTINGS ----------
+async function drawSettings() {
+  const s = await api('/api/admin/settings');
+  $('#view').innerHTML = `<div class="card pad" style="max-width:520px">
+    <label>Store name</label><input id="s1" value="${esc(s.store_name)}">
+    <label>Address / area</label><input id="s2" value="${esc(s.address)}">
+    <label>Phone</label><input id="s3" value="${esc(s.phone)}">
+    <label>Opening hours</label><input id="s4" value="${esc(s.hours)}" placeholder="10am – 9pm, all days">
+    <label><input type="checkbox" id="s5" style="width:auto" ${s.accepting_orders === '1' ? 'checked' : ''}> Accepting online orders</label>
+    <button class="btn primary" style="margin-top:12px" id="ssv">Save</button>
+    <p class="muted">Shop link to share: <b>${location.origin}/</b></p></div>`;
+  $('#ssv').onclick = async () => { await api('/api/admin/settings', 'PUT', { store_name: $('#s1').value, address: $('#s2').value, phone: $('#s3').value, hours: $('#s4').value, accepting_orders: $('#s5').checked ? '1' : '0' }); $('#title').textContent = $('#s1').value; toast('Saved'); };
+}
+
+if (pin) start(); else showLogin();
+</script>
+</body>
+</html>
